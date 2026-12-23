@@ -20,7 +20,7 @@ jobs:
           name: fruitcracker
           description: Apple of Fortune protocol interceptor
           publish_to: 'none'
-          version: 3.0.0+1
+          version: 3.0.1+1
           environment:
             sdk: '>=3.3.0 <4.0.0'
           dependencies:
@@ -322,6 +322,17 @@ jobs:
             final List<ProbeHit> hits = [];
             int received = 0;
 
+            int _rows = 8;
+            int _cols = 5;
+
+            int get shapeRows => _rows;
+            int get shapeCols => _cols;
+
+            void shape(int r, int c) {
+              _rows = r;
+              _cols = c;
+            }
+
             void push(String message) {
               received++;
               String tag = 'raw';
@@ -343,13 +354,6 @@ jobs:
                 }
                 if (hits.length > 120) hits.removeRange(120, hits.length);
               }
-            }
-
-            int _rows = 8;
-            int _cols = 5;
-            void shape(int r, int c) {
-              _rows = r;
-              _cols = c;
             }
           }
 
@@ -477,7 +481,10 @@ jobs:
                 if (!RegExp(r'^[0-9a-fA-F]{8,}$').hasMatch(s) || s.length.isOdd) {
                   return null;
                 }
-                final l = [for (var i = 0; i < s.length; i += 2) int.parse(s.substring(i, i + 2), radix: 16)];
+                final l = [
+                  for (var i = 0; i < s.length; i += 2)
+                    int.parse(s.substring(i, i + 2), radix: 16)
+                ];
                 if (l.length <= want + 4 && l.every((e) => e <= 3)) return l;
                 return null;
               }
@@ -558,7 +565,9 @@ jobs:
             static Mapping fromJson(Map<String, dynamic> j) => Mapping(
                   path: '${j['p']}',
                   encoding: '${j['e']}',
-                  mushroomValues: [for (final v in (j['m'] as List)) (v as num).toInt()],
+                  mushroomValues: [
+                    for (final v in (j['m'] as List)) (v as num).toInt()
+                  ],
                   rows: (j['r'] as num).toInt(),
                   cols: (j['c'] as num).toInt(),
                 );
@@ -671,7 +680,9 @@ jobs:
               final bytes = <int>[];
               var i = 0;
               while (bytes.length < rows * 4 + 16) {
-                bytes.addAll(mac.convert(utf8.encode('$clientSeed:$nonce:$i')).bytes);
+                bytes.addAll(
+                  mac.convert(utf8.encode('$clientSeed:$nonce:$i')).bytes,
+                );
                 i++;
               }
               var k = 0;
@@ -688,7 +699,12 @@ jobs:
           import 'package:shared_preferences/shared_preferences.dart';
 
           class RoundLog {
-            const RoundLog({required this.rows, required this.cols, required this.hits});
+            const RoundLog({
+              required this.rows,
+              required this.cols,
+              required this.hits,
+            });
+
             final int rows;
             final int cols;
             final List<int> hits;
@@ -704,13 +720,15 @@ jobs:
               for (final s in raw) {
                 final parts = s.split('|');
                 if (parts.length != 3) continue;
+                final hits = <int>[];
+                for (final t in parts[2].split(',')) {
+                  final v = int.tryParse(t);
+                  if (v != null) hits.add(v);
+                }
                 out.add(RoundLog(
                   rows: int.tryParse(parts[0]) ?? 0,
                   cols: int.tryParse(parts[1]) ?? 0,
-                  hits: [
-                    for (final t in parts[2].split(','))
-                      if (int.tryParse(t) != null) int.parse(t)
-                  ],
+                  hits: hits,
                 ));
               }
               return out;
@@ -752,7 +770,6 @@ jobs:
           import 'dart:async';
 
           import 'board.dart';
-          import 'bridge.dart';
           import 'frames.dart';
           import 'mapper.dart';
 
@@ -806,7 +823,10 @@ jobs:
               _sig = '';
               onState(true);
               onLog(EngineLog('المحرك بدأ • المصدر: ${source.name}'));
-              _t = Timer.periodic(Duration(milliseconds: intervalMs), (_) => _tick());
+              _t = Timer.periodic(
+                Duration(milliseconds: intervalMs),
+                (_) => _tick(),
+              );
             }
 
             void stop({bool silent = false}) {
@@ -828,7 +848,9 @@ jobs:
                     _mush = m;
                     _played = 0;
                     _seen = f;
-                    onLog(EngineLog('لوحة جديدة: ${m.map((e) => e + 1).join(" ")}'));
+                    onLog(EngineLog(
+                      'لوحة جديدة: ${m.map((e) => e + 1).join(" ")}',
+                    ));
                   }
                   break;
                 }
@@ -850,13 +872,11 @@ jobs:
                   stop();
                   return;
                 }
-                var col = mush[_played];
+                final col = mush[_played];
                 if (col < 0) {
-                  final rates = <double>[];
-                  for (var c = 0; c < spec.cols; c++) {
-                    rates.add(0);
-                  }
-                  col = rates.indexOf(rates.reduce((a, b) => a < b ? a : b));
+                  onLog(EngineLog('صف بلا توقع — تخطي', error: true));
+                  _played++;
+                  return;
                 }
                 final ok = await tapFn(_played, col);
                 onBoard(Mapper.toBoard(mush, spec.rows, spec.cols, _played + 1));
@@ -1231,8 +1251,6 @@ jobs:
           }
           EOF
           cat > src/lib/screens/run.dart <<'EOF'
-          import 'dart:async';
-
           import 'package:flutter/material.dart';
 
           import '../board.dart';
@@ -1290,8 +1308,12 @@ jobs:
               final box = _key.currentContext?.findRenderObject() as RenderBox?;
               if (box == null) return false;
               final size = box.size;
-              final x = size.width * (_spec.left + (col + 0.5) * (_spec.right - _spec.left) / _spec.cols);
-              final y = size.height * (_spec.top + (row + 0.5) * (_spec.bottom - _spec.top) / _spec.rows);
+              final x = size.width *
+                  (_spec.left +
+                      (col + 0.5) * (_spec.right - _spec.left) / _spec.cols);
+              final y = size.height *
+                  (_spec.top +
+                      (row + 0.5) * (_spec.bottom - _spec.top) / _spec.rows);
               final g = box.localToGlobal(Offset(x, y));
               return Bridge.tap(g.dx.round(), g.dy.round());
             }
@@ -1345,8 +1367,10 @@ jobs:
                         _s('أسفل', _spec.bottom, (v) => _spec = _spec.copy(bottom: v)),
                         _s('يسار', _spec.left, (v) => _spec = _spec.copy(left: v)),
                         _s('يمين', _spec.right, (v) => _spec = _spec.copy(right: v)),
-                        Text('فاصل ${_interval}ms',
-                            style: const TextStyle(fontSize: 12, color: kMuted)),
+                        Text(
+                          'فاصل ${_interval}ms',
+                          style: const TextStyle(fontSize: 12, color: kMuted),
+                        ),
                         Slider(
                           value: _interval.toDouble(),
                           min: 400,
@@ -1487,15 +1511,24 @@ jobs:
             Widget _t(String title, String body) => Card(
                   color: kCard,
                   child: ExpansionTile(
-                    title: Text(title,
-                        style: const TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 14)),
+                    title: Text(
+                      title,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 14,
+                      ),
+                    ),
                     childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
                     expandedCrossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(body,
-                          style: const TextStyle(
-                              fontSize: 13, height: 1.7, color: kMuted)),
+                      Text(
+                        body,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          height: 1.7,
+                          color: kMuted,
+                        ),
+                      ),
                     ],
                   ),
                 );
@@ -1600,8 +1633,6 @@ jobs:
             }
           }
           EOF
-          cat > src/lib/frames_shape.dart <<'EOF'
-          EOF
           cat > native/MainActivity.kt <<'EOF'
           package com.surebet.fruitcracker
 
@@ -1639,12 +1670,18 @@ jobs:
                       }
               }
 
-              private fun alive(): Boolean = try { Shizuku.pingBinder() } catch (t: Throwable) { false }
+              private fun alive(): Boolean = try {
+                  Shizuku.pingBinder()
+              } catch (t: Throwable) {
+                  false
+              }
 
               private fun granted(): Boolean = try {
                   alive() && Shizuku.checkSelfPermission() ==
                       android.content.pm.PackageManager.PERMISSION_GRANTED
-              } catch (t: Throwable) { false }
+              } catch (t: Throwable) {
+                  false
+              }
 
               private fun status(): Map<String, Any> = mapOf(
                   "alive" to alive(),
@@ -1653,7 +1690,10 @@ jobs:
               )
 
               private fun request() {
-                  try { if (alive() && !granted()) Shizuku.requestPermission(reqCode) } catch (t: Throwable) {}
+                  try {
+                      if (alive() && !granted()) Shizuku.requestPermission(reqCode)
+                  } catch (t: Throwable) {
+                  }
               }
 
               private fun exec(cmd: String): String {
@@ -1663,29 +1703,44 @@ jobs:
                       val out = p.inputStream.bufferedReader().readText()
                       p.waitFor()
                       out
-                  } catch (t: Throwable) { "" }
+                  } catch (t: Throwable) {
+                      ""
+                  }
               }
 
               private fun capture(): String = try {
-                  val p = Shizuku.newProcess(arrayOf("sh", "-c", "screencap -p | base64 -w0"), null, null)
+                  val p = Shizuku.newProcess(
+                      arrayOf("sh", "-c", "screencap -p | base64 -w0"),
+                      null,
+                      null
+                  )
                   val buf = ByteArrayOutputStream()
                   p.inputStream.copyTo(buf)
                   p.waitFor()
                   buf.toString("UTF-8").replace("\n", "").replace("\r", "")
-              } catch (t: Throwable) { "" }
+              } catch (t: Throwable) {
+                  ""
+              }
 
               private fun tap(x: Int, y: Int): Boolean {
                   if (TapService.instance != null && TapService.tap(x, y)) return true
                   return try {
-                      val p = Shizuku.newProcess(arrayOf("sh", "-c", "input tap $x $y"), null, null)
+                      val p = Shizuku.newProcess(
+                          arrayOf("sh", "-c", "input tap $x $y"),
+                          null,
+                          null
+                      )
                       p.waitFor() == 0
-                  } catch (t: Throwable) { false }
+                  } catch (t: Throwable) {
+                      false
+                  }
               }
 
               private fun accessOn(): Boolean {
                   val want = ComponentName(this, TapService::class.java)
                   val flat = Settings.Secure.getString(
-                      contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                      contentResolver,
+                      Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
                   ) ?: return false
                   return flat.contains(want.flattenToString())
               }
@@ -1700,9 +1755,14 @@ jobs:
           import android.view.accessibility.AccessibilityEvent
 
           class TapService : AccessibilityService() {
-              override fun onServiceConnected() { instance = this }
+              override fun onServiceConnected() {
+                  instance = this
+              }
+
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
               override fun onInterrupt() {}
+
               override fun onDestroy() {
                   if (instance === this) instance = null
                   super.onDestroy()
@@ -1710,17 +1770,22 @@ jobs:
 
               companion object {
                   var instance: TapService? = null
+
                   fun tap(x: Int, y: Int): Boolean {
                       val svc = instance ?: return false
                       return try {
                           val path = Path()
                           path.moveTo(x.toFloat(), y.toFloat())
                           val g = GestureDescription.Builder()
-                              .addStroke(GestureDescription.StrokeDescription(path, 0, 45))
+                              .addStroke(
+                                  GestureDescription.StrokeDescription(path, 0, 45)
+                              )
                               .build()
                           svc.dispatchGesture(g, null, null)
                           true
-                      } catch (t: Throwable) { false }
+                      } catch (t: Throwable) {
+                          false
+                      }
                   }
               }
           }
@@ -1778,7 +1843,9 @@ jobs:
                       android:exported="true"
                       android:multiprocess="false"
                       android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
-                  <meta-data android:name="flutterEmbedding" android:value="2" />
+                  <meta-data
+                      android:name="flutterEmbedding"
+                      android:value="2" />
               </application>
               <queries>
                   <package android:name="com.onexbet.app" />
@@ -1818,7 +1885,6 @@ jobs:
           flutter create --platforms=android --org com.surebet --project-name fruitcracker /tmp/app
           rm -rf /tmp/app/lib /tmp/app/test /tmp/app/analysis_options.yaml
           cp -r src/lib /tmp/app/lib
-          rm -f /tmp/app/lib/frames_shape.dart
           cp src/pubspec.yaml /tmp/app/pubspec.yaml
           K=/tmp/app/android/app/src/main/kotlin/com/surebet/fruitcracker
           mkdir -p $K /tmp/app/android/app/src/main/res/xml
