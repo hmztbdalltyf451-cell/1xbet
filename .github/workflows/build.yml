@@ -20,7 +20,7 @@ jobs:
           name: fruitcracker
           description: Apple of Fortune protocol interceptor
           publish_to: 'none'
-          version: 3.0.1+1
+          version: 3.0.2+1
           environment:
             sdk: '>=3.3.0 <4.0.0'
           dependencies:
@@ -1877,7 +1877,7 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Scaffold and inject
+      - name: Scaffold and inject files
         run: |
           set -e
           flutter --version
@@ -1892,17 +1892,62 @@ jobs:
           cp native/TapService.kt $K/TapService.kt
           cp native/res/tap_service.xml /tmp/app/android/app/src/main/res/xml/tap_service.xml
           cp native/AndroidManifest.xml /tmp/app/android/app/src/main/AndroidManifest.xml
+
+      - name: Patch gradle dependencies
+        run: |
+          set -e
           python3 - <<'PY'
+          import re
+          import sys
           from pathlib import Path
-          p = Path('/tmp/app/android/app/build.gradle.kts')
-          s = p.read_text()
-          s = s.replace('dependencies {',
-              'dependencies {\n    implementation("dev.rikka.shizuku:api:13.1.5")\n    implementation("dev.rikka.shizuku:provider:13.1.5")')
-          s = s.replace('minSdk = flutter.minSdkVersion', 'minSdk = 24')
-          p.write_text(s)
+
+          app = Path('/tmp/app/android/app')
+          kts = app / 'build.gradle.kts'
+          groovy = app / 'build.gradle'
+          target = kts if kts.exists() else groovy
+          src = target.read_text()
+
+          if 'rikka' not in src:
+              if target.suffix == '.kts':
+                  src += ('\n\ndependencies {\n'
+                          '    implementation("dev.rikka.shizuku:api:13.1.5")\n'
+                          '    implementation("dev.rikka.shizuku:provider:13.1.5")\n'
+                          '}\n')
+              else:
+                  src += ('\n\ndependencies {\n'
+                          '    implementation "dev.rikka.shizuku:api:13.1.5"\n'
+                          '    implementation "dev.rikka.shizuku:provider:13.1.5"\n'
+                          '}\n')
+
+          src = re.sub(r'minSdkVersion\s+flutter\.minSdkVersion', 'minSdkVersion 24', src)
+          src = re.sub(r'minSdk\s*=\s*flutter\.minSdkVersion', 'minSdk = 24', src)
+          src = re.sub(r'minSdk\s*=\s*(\d+)',
+                       lambda m: 'minSdk = %d' % max(24, int(m.group(1))), src)
+          src = re.sub(r'minSdkVersion\s+(\d+)',
+                       lambda m: 'minSdkVersion %d' % max(24, int(m.group(1))), src)
+          target.write_text(src)
+
+          settings = Path('/tmp/app/android/settings.gradle.kts')
+          if not settings.exists():
+              settings = Path('/tmp/app/android/settings.gradle')
+          text = settings.read_text()
+          if 'mavenCentral' not in text and 'google()' in text:
+              settings.write_text(text.replace('google()', 'google()\n        mavenCentral()', 1))
+
+          final = target.read_text()
+          print('--- gradle file: %s ---' % target.name)
+          print('\n'.join(final.splitlines()[-16:]))
+          print('--- mavenCentral present: %s ---' % ('mavenCentral' in settings.read_text()))
+          if 'rikka' not in final:
+              sys.exit('PATCH FAILED: rikka dependency missing')
           PY
+
+      - name: Verify dependency resolves
+        run: |
+          set -e
           cd /tmp/app
           flutter pub get
+          ./android/gradlew -p android :app:dependencies --configuration releaseCompileClasspath | grep -i rikka
 
       - name: Build release apk
         run: |
