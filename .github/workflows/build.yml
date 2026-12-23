@@ -1,0 +1,1851 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Materialize sources
+        run: |
+          set -e
+          mkdir -p src/lib/screens native/res/xml
+          cat > src/pubspec.yaml <<'EOF'
+          name: fruitcracker
+          description: Apple of Fortune protocol interceptor
+          publish_to: 'none'
+          version: 3.0.0+1
+          environment:
+            sdk: '>=3.3.0 <4.0.0'
+          dependencies:
+            flutter:
+              sdk: flutter
+            image: ^4.1.7
+            shared_preferences: ^2.2.2
+            webview_flutter: ^4.10.0
+            crypto: ^3.0.3
+          dev_dependencies:
+            flutter_test:
+              sdk: flutter
+          flutter:
+            uses-material-design: true
+          EOF
+          cat > src/lib/hooks.dart <<'EOF'
+          const String kHooks = r'''
+          (function () {
+            if (window.__fc) { return; }
+            window.__fc = { on: true, canvas: false };
+            var send = function (tag, data) {
+              try {
+                window.FcBridge.postMessage(JSON.stringify({ tag: tag, data: data }));
+              } catch (e) {}
+            };
+            var clip = function (v) {
+              var s = typeof v === 'string' ? v : String(v);
+              return s.length > 60000 ? s.slice(0, 60000) : s;
+            };
+            var WS = window.WebSocket;
+            if (WS) {
+              var P = function (url, proto) {
+                var ws = proto ? new WS(url, proto) : new WS(url);
+                send('ws_open', String(url));
+                ws.addEventListener('message', function (e) {
+                  send('ws_in', clip(e.data));
+                });
+                return ws;
+              };
+              P.prototype = WS.prototype;
+              P.CONNECTING = 0; P.OPEN = 1; P.CLOSING = 2; P.CLOSED = 3;
+              window.WebSocket = P;
+            }
+            var jp = JSON.parse;
+            JSON.parse = function (t, r) {
+              var v = jp(t, r);
+              send('json', clip(t));
+              return v;
+            };
+            var xo = XMLHttpRequest.prototype.open;
+            var xs = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function (m, u) {
+              this.__u = u;
+              return xo.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.send = function (b) {
+              var self = this;
+              if (b) { send('xhr_out', clip(String(b))); }
+              self.addEventListener('load', function () {
+                send('xhr_in', clip(String(self.__u) + ' => ' + String(self.responseText)));
+              });
+              return xs.apply(this, arguments);
+            };
+            var fo = window.fetch;
+            if (fo) {
+              window.fetch = function (a, b) {
+                var u = typeof a === 'string' ? a : (a && a.url) || '';
+                if (b && b.body) { send('xhr_out', clip(String(b.body))); }
+                return fo.apply(this, arguments).then(function (r) {
+                  try {
+                    r.clone().text().then(function (t) { send('xhr_in', clip(u + ' => ' + t)); });
+                  } catch (e) {}
+                  return r;
+                });
+              };
+            }
+            var di = CanvasRenderingContext2D.prototype.drawImage;
+            CanvasRenderingContext2D.prototype.drawImage = function (img) {
+              if (window.__fc.canvas) {
+                send('sprite', JSON.stringify({
+                  s: img && (img.src || img.currentSrc || ''),
+                  x: arguments[1], y: arguments[2]
+                }));
+              }
+              return di.apply(this, arguments);
+            };
+            window.__fc.dump = function () { send('dump', 'manual'); };
+            window.__fc.pick = function (n) {
+              var b = document.querySelectorAll('canvas');
+              send('pick', String(n) + '/' + b.length);
+            };
+            send('ready', String(location.href));
+          })();
+          ''';
+          EOF
+          cat > src/lib/bridge.dart <<'EOF'
+          import 'dart:convert';
+          import 'dart:typed_data';
+
+          import 'package:flutter/services.dart';
+
+          class Bridge {
+            static const _ch = MethodChannel('cracker/bridge');
+
+            static Future<Map<String, dynamic>> status() async {
+              final r = await _ch.invokeMethod('status');
+              return Map<String, dynamic>.from(r as Map);
+            }
+
+            static Future<void> request() async => _ch.invokeMethod('request');
+
+            static Future<String> sh(String cmd) async {
+              final r = await _ch.invokeMethod('sh', {'cmd': cmd});
+              return (r as String?) ?? '';
+            }
+
+            static Future<Uint8List?> capture() async {
+              final b64 = await _ch.invokeMethod('capture') as String?;
+              if (b64 == null || b64.isEmpty) return null;
+              try {
+                return base64Decode(b64.replaceAll(RegExp(r'\s'), ''));
+              } catch (_) {
+                return null;
+              }
+            }
+
+            static Future<bool> tap(int x, int y) async {
+              final ok = await _ch.invokeMethod('tap', {'x': x, 'y': y});
+              return ok == true;
+            }
+
+            static Future<bool> accOn() async {
+              final r = await _ch.invokeMethod('accessibility');
+              return r == true;
+            }
+          }
+          EOF
+          cat > src/lib/board.dart <<'EOF'
+          import 'dart:math' as math;
+          import 'dart:typed_data';
+
+          import 'package:image/image.dart' as img;
+
+          enum CellState { hidden, safe, mushroom }
+
+          class GridSpec {
+            const GridSpec({
+              required this.rows,
+              required this.cols,
+              required this.left,
+              required this.top,
+              required this.right,
+              required this.bottom,
+            });
+
+            final int rows;
+            final int cols;
+            final double left;
+            final double top;
+            final double right;
+            final double bottom;
+
+            GridSpec copy({
+              int? rows,
+              int? cols,
+              double? left,
+              double? top,
+              double? right,
+              double? bottom,
+            }) =>
+                GridSpec(
+                  rows: rows ?? this.rows,
+                  cols: cols ?? this.cols,
+                  left: left ?? this.left,
+                  top: top ?? this.top,
+                  right: right ?? this.right,
+                  bottom: bottom ?? this.bottom,
+                );
+
+            Map<String, dynamic> toJson() => {
+                  'r': rows,
+                  'c': cols,
+                  'l': left,
+                  't': top,
+                  'ri': right,
+                  'b': bottom,
+                };
+
+            static GridSpec fromJson(Map<String, dynamic> j) => GridSpec(
+                  rows: (j['r'] as num).toInt(),
+                  cols: (j['c'] as num).toInt(),
+                  left: (j['l'] as num).toDouble(),
+                  top: (j['t'] as num).toDouble(),
+                  right: (j['ri'] as num).toDouble(),
+                  bottom: (j['b'] as num).toDouble(),
+                );
+          }
+
+          class CellBox {
+            const CellBox(this.row, this.col, this.state);
+            final int row;
+            final int col;
+            final CellState state;
+          }
+
+          class BoardRead {
+            const BoardRead(this.cells);
+            final List<CellBox> cells;
+
+            CellBox? at(int r, int c) {
+              for (final x in cells) {
+                if (x.row == r && x.col == c) return x;
+              }
+              return null;
+            }
+          }
+
+          BoardRead readBoard(Uint8List png, GridSpec g, double sens) {
+            final im = img.decodePng(png);
+            if (im == null) throw const FormatException('bad png');
+            final w = im.width.toDouble();
+            final h = im.height.toDouble();
+            final gw = (g.right - g.left) * w;
+            final gh = (g.bottom - g.top) * h;
+            if (gw <= 4 || gh <= 4) throw const FormatException('small grid');
+            final cw = gw / g.cols;
+            final ch = gh / g.rows;
+            final lums = <double>[];
+            final idx = <List<int>>[];
+
+            for (var r = 0; r < g.rows; r++) {
+              idx.add([]);
+              for (var c = 0; c < g.cols; c++) {
+                final cx = (g.left * w) + (c + 0.5) * cw;
+                final cy = (g.top * h) + (r + 0.5) * ch;
+                final rad = (math.min(cw, ch) * 0.30).clamp(2.0, 40.0);
+                var acc = 0.0;
+                var n = 0;
+                for (var dy = -rad; dy <= rad; dy += 2) {
+                  for (var dx = -rad; dx <= rad; dx += 2) {
+                    if (dx * dx + dy * dy > rad * rad) continue;
+                    final px = (cx + dx).round().clamp(0, im.width - 1);
+                    final py = (cy + dy).round().clamp(0, im.height - 1);
+                    final p = im.getPixel(px, py);
+                    acc += 0.299 * p.r + 0.587 * p.g + 0.114 * p.b;
+                    n++;
+                  }
+                }
+                lums.add(n == 0 ? 0.0 : acc / n);
+                idx[r].add(lums.length - 1);
+              }
+            }
+
+            final mean = lums.isEmpty
+                ? 0.0
+                : lums.reduce((a, b) => a + b) / lums.length;
+            final k = 0.02 + sens * 0.10;
+            final out = <CellBox>[];
+            for (var r = 0; r < g.rows; r++) {
+              for (var c = 0; c < g.cols; c++) {
+                final l = lums[idx[r][c]];
+                var st = CellState.hidden;
+                if (l > mean * (1 + k)) st = CellState.safe;
+                if (l < mean * (1 - k)) st = CellState.mushroom;
+                out.add(CellBox(r, c, st));
+              }
+            }
+            return BoardRead(out);
+          }
+          EOF
+          cat > src/lib/frames.dart <<'EOF'
+          import 'dart:convert';
+
+          class Frame {
+            Frame(this.tag, this.raw);
+            final String tag;
+            final String raw;
+            final DateTime at = DateTime.now();
+          }
+
+          class ProbeHit {
+            ProbeHit({
+              required this.path,
+              required this.values,
+              required this.score,
+              required this.encoding,
+              required this.source,
+            });
+
+            final String path;
+            final List<int> values;
+            final double score;
+            final String encoding;
+            final String source;
+          }
+
+          class FrameBus {
+            final List<Frame> frames = [];
+            final List<ProbeHit> hits = [];
+            int received = 0;
+
+            void push(String message) {
+              received++;
+              String tag = 'raw';
+              String data = message;
+              try {
+                final m = jsonDecode(message);
+                if (m is Map) {
+                  tag = '${m['tag']}';
+                  data = '${m['data']}';
+                }
+              } catch (_) {}
+              frames.insert(0, Frame(tag, data));
+              if (frames.length > 300) frames.removeLast();
+              final rows = _rows;
+              final cols = _cols;
+              if (rows > 0 && cols > 0) {
+                for (final h in probe(data, rows, cols, tag)) {
+                  hits.insert(0, h);
+                }
+                if (hits.length > 120) hits.removeRange(120, hits.length);
+              }
+            }
+
+            int _rows = 8;
+            int _cols = 5;
+            void shape(int r, int c) {
+              _rows = r;
+              _cols = c;
+            }
+          }
+
+          List<ProbeHit> probe(String text, int rows, int cols, String tag) {
+            final out = <ProbeHit>[];
+            final want = rows * cols;
+            Object? root;
+            try {
+              root = jsonDecode(text);
+            } catch (_) {
+              root = null;
+            }
+            if (root != null) {
+              _walk(root, r'$', (path, list, enc, name) {
+                final score = _score(list, want, rows, cols, name);
+                if (score > 0) {
+                  out.add(ProbeHit(
+                    path: path,
+                    values: list,
+                    score: score,
+                    encoding: enc,
+                    source: tag,
+                  ));
+                }
+              });
+            }
+            for (final enc in ['b64', 'hex', 'digits']) {
+              final list = _decodeString(text, enc, want);
+              if (list != null) {
+                out.add(ProbeHit(
+                  path: r'$',
+                  values: list,
+                  score: 55,
+                  encoding: enc,
+                  source: tag,
+                ));
+              }
+            }
+            out.sort((a, b) => b.score.compareTo(a.score));
+            return out.take(6).toList();
+          }
+
+          void _walk(
+            Object? node,
+            String path,
+            void Function(String, List<int>, String, String) emit,
+          ) {
+            if (node is List) {
+              if (node.isNotEmpty && node.first is num) {
+                final list = [for (final e in node) if (e is num) e.toInt()];
+                if (list.length == node.length) emit(path, list, 'numbers', path);
+              }
+              if (node.isNotEmpty && node.first is List) {
+                final flat = <int>[];
+                var ok = true;
+                for (final r in node) {
+                  if (r is! List) {
+                    ok = false;
+                    break;
+                  }
+                  for (final c in r) {
+                    if (c is num) {
+                      flat.add(c.toInt());
+                    } else {
+                      ok = false;
+                    }
+                  }
+                }
+                if (ok && flat.isNotEmpty) emit(path, flat, 'matrix', path);
+              }
+              for (var i = 0; i < node.length && i < 60; i++) {
+                _walk(node[i], '$path[$i]', emit);
+              }
+              return;
+            }
+            if (node is Map) {
+              for (final e in node.entries) {
+                _walk(e.value, '$path.${e.key}', emit);
+              }
+              return;
+            }
+            if (node is String) {
+              final s = node.trim();
+              for (final enc in ['digits', 'hex', 'b64']) {
+                final l = _decodeString(s, enc, 40);
+                if (l != null) emit(path, l, enc, path);
+              }
+            }
+          }
+
+          double _score(List<int> v, int want, int rows, int cols, String name) {
+            var s = 0.0;
+            if (v.length == want) s += 60;
+            if (v.length == want + 1 || v.length == want + 2) s += 28;
+            if (v.length != want) s -= 12;
+            if (v.isEmpty) return 0;
+            final uniq = v.toSet();
+            if (uniq.length >= 2 && uniq.length <= 4) s += 18;
+            final mx = v.reduce((a, b) => a > b ? a : b);
+            if (mx <= 9) s += 10;
+            if (RegExp(r'apple|cell|board|field|grid|result|map|fruit|pos', caseSensitive: false)
+                .hasMatch(name)) {
+              s += 40;
+            }
+            if (v.length == cols) s += 10;
+            if (v.length == rows) s += 8;
+            return s;
+          }
+
+          List<int>? _decodeString(String raw, String enc, int want) {
+            final s = raw.trim();
+            try {
+              if (enc == 'digits') {
+                if (!RegExp(r'^[0-9,\s]{6,}$').hasMatch(s)) return null;
+                final parts = s.split(RegExp(r'[,\s]+'));
+                final l = <int>[];
+                for (final p in parts) {
+                  final v = int.tryParse(p);
+                  if (v != null && v >= 0 && v <= 9) l.add(v);
+                }
+                if (l.length >= 6 && l.length <= want + 4) return l;
+                return null;
+              }
+              if (enc == 'hex') {
+                if (!RegExp(r'^[0-9a-fA-F]{8,}$').hasMatch(s) || s.length.isOdd) {
+                  return null;
+                }
+                final l = [for (var i = 0; i < s.length; i += 2) int.parse(s.substring(i, i + 2), radix: 16)];
+                if (l.length <= want + 4 && l.every((e) => e <= 3)) return l;
+                return null;
+              }
+              if (enc == 'b64') {
+                if (s.length < 6) return null;
+                final b = base64Decode(base64.normalize(s));
+                if (b.length <= want + 4 && b.every((e) => e <= 3)) {
+                  return [for (final e in b) e];
+                }
+                return null;
+              }
+            } catch (_) {
+              return null;
+            }
+            return null;
+          }
+
+          Object? extract(String text, String path) {
+            Object? node;
+            try {
+              node = jsonDecode(text);
+            } catch (_) {
+              return null;
+            }
+            final tokens = RegExp(r'\$|\.([A-Za-z0-9_]+)|\[(\d+)\]')
+                .allMatches(path)
+                .toList();
+            for (final t in tokens) {
+              if (t.group(1) != null) {
+                if (node is Map) {
+                  node = node[t.group(1)!];
+                } else {
+                  return null;
+                }
+              } else if (t.group(2) != null) {
+                final i = int.parse(t.group(2)!);
+                if (node is List && i < node.length) {
+                  node = node[i];
+                } else {
+                  return null;
+                }
+              }
+            }
+            return node;
+          }
+          EOF
+          cat > src/lib/mapper.dart <<'EOF'
+          import 'dart:convert';
+
+          import 'package:shared_preferences/shared_preferences.dart';
+
+          import 'board.dart';
+          import 'frames.dart';
+
+          class Mapping {
+            const Mapping({
+              required this.path,
+              required this.encoding,
+              required this.mushroomValues,
+              required this.rows,
+              required this.cols,
+            });
+
+            final String path;
+            final String encoding;
+            final List<int> mushroomValues;
+            final int rows;
+            final int cols;
+
+            Map<String, dynamic> toJson() => {
+                  'p': path,
+                  'e': encoding,
+                  'm': mushroomValues,
+                  'r': rows,
+                  'c': cols,
+                };
+
+            static Mapping fromJson(Map<String, dynamic> j) => Mapping(
+                  path: '${j['p']}',
+                  encoding: '${j['e']}',
+                  mushroomValues: [for (final v in (j['m'] as List)) (v as num).toInt()],
+                  rows: (j['r'] as num).toInt(),
+                  cols: (j['c'] as num).toInt(),
+                );
+          }
+
+          class Mapper {
+            static const _key = 'fc_mapping';
+
+            static Future<Mapping?> load() async {
+              final p = await SharedPreferences.getInstance();
+              final raw = p.getString(_key);
+              if (raw == null || raw.isEmpty) return null;
+              try {
+                return Mapping.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+              } catch (_) {
+                return null;
+              }
+            }
+
+            static Future<void> save(Mapping m) async {
+              final p = await SharedPreferences.getInstance();
+              await p.setString(_key, jsonEncode(m.toJson()));
+            }
+
+            static Future<void> clear() async {
+              final p = await SharedPreferences.getInstance();
+              await p.remove(_key);
+            }
+
+            static List<int>? mushrooms(Frame f, Mapping m) {
+              final node = extract(f.raw, m.path);
+              List<int>? flat;
+              if (node is List) {
+                if (node.isNotEmpty && node.first is num) {
+                  flat = [for (final e in node) if (e is num) e.toInt()];
+                } else {
+                  flat = [];
+                  for (final r in node) {
+                    if (r is List) {
+                      for (final c in r) {
+                        if (c is num) flat.add(c.toInt());
+                      }
+                    }
+                  }
+                }
+              }
+              if (flat == null) return null;
+              if (flat.length < m.rows * m.cols) return null;
+              final out = <int>[];
+              for (var r = 0; r < m.rows; r++) {
+                var found = -1;
+                for (var c = 0; c < m.cols; c++) {
+                  if (m.mushroomValues.contains(flat[r * m.cols + c])) {
+                    found = c;
+                    break;
+                  }
+                }
+                out.add(found);
+              }
+              return out;
+            }
+
+            static BoardRead toBoard(List<int> mush, int rows, int cols, int played) {
+              final cells = <CellBox>[];
+              for (var r = 0; r < rows; r++) {
+                for (var c = 0; c < cols; c++) {
+                  var st = CellState.hidden;
+                  if (r < played) {
+                    st = (mush[r] == c) ? CellState.mushroom : CellState.safe;
+                  } else if (mush[r] == c) {
+                    st = CellState.mushroom;
+                  }
+                  cells.add(CellBox(r, c, st));
+                }
+              }
+              return BoardRead(cells);
+            }
+          }
+          EOF
+          cat > src/lib/seeds.dart <<'EOF'
+          import 'dart:convert';
+
+          import 'package:crypto/crypto.dart';
+
+          class SeedRound {
+            SeedRound({
+              required this.serverSeed,
+              required this.serverHash,
+              required this.clientSeed,
+              required this.nonce,
+              required this.rows,
+              required this.cols,
+            });
+
+            final String serverSeed;
+            final String serverHash;
+            final String clientSeed;
+            final int nonce;
+            final int rows;
+            final int cols;
+
+            bool get hashOk {
+              if (serverHash.isEmpty) return true;
+              final h = sha256.convert(utf8.encode(serverSeed)).toString();
+              return h == serverHash.trim().toLowerCase();
+            }
+
+            List<int> board() {
+              final mac = Hmac(sha256, utf8.encode(serverSeed));
+              final bytes = <int>[];
+              var i = 0;
+              while (bytes.length < rows * 4 + 16) {
+                bytes.addAll(mac.convert(utf8.encode('$clientSeed:$nonce:$i')).bytes);
+                i++;
+              }
+              var k = 0;
+              final out = <int>[];
+              for (var r = 0; r < rows; r++) {
+                out.add(bytes[k] % cols);
+                k++;
+              }
+              return out;
+            }
+          }
+          EOF
+          cat > src/lib/stats.dart <<'EOF'
+          import 'package:shared_preferences/shared_preferences.dart';
+
+          class RoundLog {
+            const RoundLog({required this.rows, required this.cols, required this.hits});
+            final int rows;
+            final int cols;
+            final List<int> hits;
+          }
+
+          class Stats {
+            static const _key = 'fc_rounds';
+
+            static Future<List<RoundLog>> load() async {
+              final p = await SharedPreferences.getInstance();
+              final raw = p.getStringList(_key) ?? const <String>[];
+              final out = <RoundLog>[];
+              for (final s in raw) {
+                final parts = s.split('|');
+                if (parts.length != 3) continue;
+                out.add(RoundLog(
+                  rows: int.tryParse(parts[0]) ?? 0,
+                  cols: int.tryParse(parts[1]) ?? 0,
+                  hits: [
+                    for (final t in parts[2].split(','))
+                      if (int.tryParse(t) != null) int.parse(t)
+                  ],
+                ));
+              }
+              return out;
+            }
+
+            static Future<void> add(RoundLog r) async {
+              final p = await SharedPreferences.getInstance();
+              final raw = p.getStringList(_key) ?? <String>[];
+              raw.insert(0, '${r.rows}|${r.cols}|${r.hits.join(',')}');
+              if (raw.length > 400) raw.removeRange(400, raw.length);
+              await p.setStringList(_key, raw);
+            }
+
+            static Future<void> clear() async {
+              final p = await SharedPreferences.getInstance();
+              await p.remove(_key);
+            }
+
+            static List<double> rates(List<RoundLog> logs, int rows, int cols) {
+              final total = List<int>.filled(rows * cols, 0);
+              final hit = List<int>.filled(rows * cols, 0);
+              for (final l in logs) {
+                if (l.rows != rows || l.cols != cols) continue;
+                for (var i = 0; i < total.length; i++) {
+                  total[i]++;
+                }
+                for (final x in l.hits) {
+                  if (x >= 0 && x < hit.length) hit[x]++;
+                }
+              }
+              return [
+                for (var i = 0; i < total.length; i++)
+                  total[i] == 0 ? 0.2 : hit[i] / total[i]
+              ];
+            }
+          }
+          EOF
+          cat > src/lib/engine.dart <<'EOF'
+          import 'dart:async';
+
+          import 'board.dart';
+          import 'bridge.dart';
+          import 'frames.dart';
+          import 'mapper.dart';
+
+          enum Source { frame, stats }
+
+          class EngineLog {
+            EngineLog(this.msg, {this.error = false});
+            final String msg;
+            final bool error;
+            final DateTime at = DateTime.now();
+          }
+
+          typedef TapFn = Future<bool> Function(int row, int col);
+
+          class Engine {
+            Engine({
+              required this.spec,
+              required this.mapping,
+              required this.bus,
+              required this.tapFn,
+              required this.onLog,
+              required this.onBoard,
+              required this.onState,
+              required this.intervalMs,
+              required this.source,
+            });
+
+            final GridSpec spec;
+            final Mapping mapping;
+            final FrameBus bus;
+            final TapFn tapFn;
+            final void Function(EngineLog) onLog;
+            final void Function(BoardRead) onBoard;
+            final void Function(bool) onState;
+            final int intervalMs;
+            final Source source;
+
+            bool running = false;
+            Timer? _t;
+            bool _busy = false;
+            int _played = 0;
+            List<int>? _mush;
+            String _sig = '';
+            Frame? _seen;
+
+            Future<void> start() async {
+              if (running) return;
+              running = true;
+              _played = 0;
+              _mush = null;
+              _sig = '';
+              onState(true);
+              onLog(EngineLog('المحرك بدأ • المصدر: ${source.name}'));
+              _t = Timer.periodic(Duration(milliseconds: intervalMs), (_) => _tick());
+            }
+
+            void stop({bool silent = false}) {
+              running = false;
+              _t?.cancel();
+              _t = null;
+              onState(false);
+              if (!silent) onLog(EngineLog('تم الإيقاف'));
+            }
+
+            void _ingest() {
+              for (final f in bus.frames) {
+                if (identical(f, _seen)) break;
+                final m = Mapper.mushrooms(f, mapping);
+                if (m != null) {
+                  final sig = m.join(',');
+                  if (sig != _sig) {
+                    _sig = sig;
+                    _mush = m;
+                    _played = 0;
+                    _seen = f;
+                    onLog(EngineLog('لوحة جديدة: ${m.map((e) => e + 1).join(" ")}'));
+                  }
+                  break;
+                }
+              }
+            }
+
+            Future<void> _tick() async {
+              if (_busy || !running) return;
+              _busy = true;
+              try {
+                _ingest();
+                final mush = _mush;
+                if (mush == null) {
+                  onLog(EngineLog('ما وصلت لوحة بعد — شغّل الجولة', error: true));
+                  return;
+                }
+                if (_played >= spec.rows) {
+                  onLog(EngineLog('اكتملت اللوحة'));
+                  stop();
+                  return;
+                }
+                var col = mush[_played];
+                if (col < 0) {
+                  final rates = <double>[];
+                  for (var c = 0; c < spec.cols; c++) {
+                    rates.add(0);
+                  }
+                  col = rates.indexOf(rates.reduce((a, b) => a < b ? a : b));
+                }
+                final ok = await tapFn(_played, col);
+                onBoard(Mapper.toBoard(mush, spec.rows, spec.cols, _played + 1));
+                onLog(EngineLog(
+                  'صف ${_played + 1} ← خلية ${col + 1} ${ok ? "✔" : "✘"}',
+                  error: !ok,
+                ));
+                _played++;
+              } catch (e) {
+                onLog(EngineLog('خطأ: $e', error: true));
+              } finally {
+                _busy = false;
+              }
+            }
+          }
+          EOF
+          cat > src/lib/widgets.dart <<'EOF'
+          import 'package:flutter/material.dart';
+
+          const kBg = Color(0xFF07100C);
+          const kCard = Color(0xFF111C16);
+          const kGreen = Color(0xFF35D07F);
+          const kMuted = Color(0xFF8FA396);
+          const kDanger = Color(0xFFFF5A5A);
+          const kApple = Color(0xFFB9793F);
+
+          class Section extends StatelessWidget {
+            const Section({
+              super.key,
+              required this.title,
+              required this.child,
+              this.trailing,
+            });
+
+            final String title;
+            final Widget child;
+            final Widget? trailing;
+
+            @override
+            Widget build(BuildContext context) {
+              return Card(
+                color: kCard,
+                margin: const EdgeInsets.symmetric(vertical: 6),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              title,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 15,
+                              ),
+                            ),
+                          ),
+                          if (trailing != null) trailing!,
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      child,
+                    ],
+                  ),
+                ),
+              );
+            }
+          }
+
+          void toast(BuildContext c, String m) {
+            ScaffoldMessenger.of(c)
+              ..clearSnackBars()
+              ..showSnackBar(SnackBar(content: Text(m)));
+          }
+          EOF
+          cat > src/lib/screens/intercept.dart <<'EOF'
+          import 'package:flutter/material.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          import '../frames.dart';
+          import '../hooks.dart';
+          import '../widgets.dart';
+
+          class InterceptScreen extends StatefulWidget {
+            const InterceptScreen({super.key, required this.bus});
+
+            final FrameBus bus;
+
+            @override
+            State<InterceptScreen> createState() => _InterceptScreenState();
+          }
+
+          class _InterceptScreenState extends State<InterceptScreen> {
+            late final WebViewController _c;
+            final _url = TextEditingController(
+              text: 'https://1xbet.com/en/games/apple-of-fortune',
+            );
+            bool _injected = false;
+
+            @override
+            void initState() {
+              super.initState();
+              _c = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..setBackgroundColor(Colors.black)
+                ..addJavaScriptChannel(
+                  'FcBridge',
+                  onMessageReceived: (m) {
+                    widget.bus.push(m.message);
+                    if (!_injected && m.message.contains('ready')) {
+                      setState(() => _injected = true);
+                    }
+                  },
+                )
+                ..setNavigationDelegate(
+                  NavigationDelegate(
+                    onPageFinished: (_) async {
+                      await _c.runJavaScript(kHooks);
+                    },
+                  ),
+                )
+                ..loadRequest(Uri.parse(_url.text));
+            }
+
+            @override
+            void dispose() {
+              _url.dispose();
+              super.dispose();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _url,
+                            style: const TextStyle(fontSize: 12),
+                            decoration: const InputDecoration(
+                              isDense: true,
+                              border: OutlineInputBorder(),
+                              labelText: 'رابط اللعبة',
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        IconButton.filled(
+                          onPressed: () => _c.loadRequest(Uri.parse(_url.text)),
+                          icon: const Icon(Icons.refresh, size: 18),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    child: Row(
+                      children: [
+                        Icon(
+                          _injected ? Icons.check_circle : Icons.hourglass_bottom,
+                          size: 14,
+                          color: _injected ? kGreen : kMuted,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          _injected ? 'الحقن فعّال' : 'بانتظار الحقن',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: _injected ? kGreen : kMuted,
+                          ),
+                        ),
+                        const Spacer(),
+                        Text(
+                          '${widget.bus.received} إطار',
+                          style: const TextStyle(fontSize: 11, color: kMuted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: WebViewWidget(controller: _c),
+                    ),
+                  ),
+                ],
+              );
+            }
+          }
+          EOF
+          cat > src/lib/screens/discover.dart <<'EOF'
+          import 'package:flutter/material.dart';
+
+          import '../frames.dart';
+          import '../mapper.dart';
+          import '../widgets.dart';
+
+          class DiscoverScreen extends StatefulWidget {
+            const DiscoverScreen({super.key, required this.bus});
+
+            final FrameBus bus;
+
+            @override
+            State<DiscoverScreen> createState() => _DiscoverScreenState();
+          }
+
+          class _DiscoverScreenState extends State<DiscoverScreen> {
+            Mapping? _saved;
+
+            @override
+            void initState() {
+              super.initState();
+              Mapper.load().then((m) {
+                if (mounted) setState(() => _saved = m);
+              });
+            }
+
+            Future<void> _adopt(ProbeHit h) async {
+              final rows = widget.bus.shapeRows;
+              final cols = widget.bus.shapeCols;
+              final uniq = h.values.toSet().toList()..sort();
+              final mush = await showDialog<List<int>>(
+                context: context,
+                builder: (_) => _PickValues(values: uniq),
+              );
+              if (mush == null) return;
+              final m = Mapping(
+                path: h.path,
+                encoding: h.encoding,
+                mushroomValues: mush,
+                rows: rows,
+                cols: cols,
+              );
+              await Mapper.save(m);
+              if (mounted) setState(() => _saved = m);
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final hits = widget.bus.hits;
+              return ListView(
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 24),
+                children: [
+                  Section(
+                    title: 'الخريطة المحفوظة',
+                    trailing: TextButton(
+                      onPressed: () async {
+                        await Mapper.clear();
+                        if (mounted) setState(() => _saved = null);
+                      },
+                      child: const Text('حذف'),
+                    ),
+                    child: Text(
+                      _saved == null
+                          ? 'ما في — اعتمد مرشحاً من الأسفل'
+                          : '${_saved!.path}\nقيم المسموم: ${_saved!.mushroomValues}',
+                      style: const TextStyle(fontSize: 11, color: kMuted),
+                    ),
+                  ),
+                  Section(
+                    title: 'مرشحو المصفوفة (${hits.length})',
+                    child: hits.isEmpty
+                        ? const Text(
+                            'افتح جولة واحدة باللعبة وبعدين ارجع هنا.',
+                            style: TextStyle(fontSize: 12, color: kMuted),
+                          )
+                        : Column(
+                            children: [
+                              for (final h in hits)
+                                ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  title: Text(
+                                    h.path,
+                                    style: const TextStyle(fontSize: 11),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  subtitle: Text(
+                                    '${h.encoding} • ${h.values.length} قيمة • ${h.values.take(12).join(" ")}',
+                                    style: const TextStyle(
+                                      fontSize: 10,
+                                      color: kMuted,
+                                    ),
+                                  ),
+                                  trailing: Text(
+                                    h.score.toStringAsFixed(0),
+                                    style: TextStyle(
+                                      color: h.score > 70 ? kGreen : kMuted,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                  onTap: () => _adopt(h),
+                                ),
+                            ],
+                          ),
+                  ),
+                  Section(
+                    title: 'آخر الإطارات',
+                    child: Column(
+                      children: [
+                        for (final f in widget.bus.frames.take(12))
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Text(
+                              '[${f.tag}] ${f.raw}',
+                              style: const TextStyle(fontSize: 9, color: kMuted),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            }
+          }
+
+          class _PickValues extends StatefulWidget {
+            const _PickValues({required this.values});
+
+            final List<int> values;
+
+            @override
+            State<_PickValues> createState() => _PickValuesState();
+          }
+
+          class _PickValuesState extends State<_PickValues> {
+            final _sel = <int>{};
+
+            @override
+            Widget build(BuildContext context) {
+              return AlertDialog(
+                title: const Text('أي قيمة = مسموم؟'),
+                content: Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final v in widget.values)
+                      FilterChip(
+                        label: Text('$v'),
+                        selected: _sel.contains(v),
+                        onSelected: (s) => setState(() {
+                          if (s) {
+                            _sel.add(v);
+                          } else {
+                            _sel.remove(v);
+                          }
+                        }),
+                      ),
+                  ],
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, null),
+                    child: const Text('إلغاء'),
+                  ),
+                  FilledButton(
+                    onPressed: _sel.isEmpty
+                        ? null
+                        : () => Navigator.pop(context, _sel.toList()..sort()),
+                    child: const Text('تثبيت'),
+                  ),
+                ],
+              );
+            }
+          }
+          EOF
+          cat > src/lib/screens/run.dart <<'EOF'
+          import 'dart:async';
+
+          import 'package:flutter/material.dart';
+
+          import '../board.dart';
+          import '../bridge.dart';
+          import '../engine.dart';
+          import '../frames.dart';
+          import '../mapper.dart';
+          import '../widgets.dart';
+
+          class RunScreen extends StatefulWidget {
+            const RunScreen({super.key, required this.bus});
+
+            final FrameBus bus;
+
+            @override
+            State<RunScreen> createState() => _RunScreenState();
+          }
+
+          class _RunScreenState extends State<RunScreen> {
+            final _key = GlobalKey();
+            GridSpec _spec = const GridSpec(
+              rows: 8,
+              cols: 5,
+              left: 0.04,
+              top: 0.08,
+              right: 0.96,
+              bottom: 0.74,
+            );
+            Mapping? _map;
+            Engine? _engine;
+            bool _running = false;
+            BoardRead? _board;
+            final _logs = <EngineLog>[];
+            int _interval = 850;
+
+            @override
+            void initState() {
+              super.initState();
+              _reload();
+            }
+
+            @override
+            void dispose() {
+              _engine?.stop(silent: true);
+              super.dispose();
+            }
+
+            Future<void> _reload() async {
+              final m = await Mapper.load();
+              if (mounted) setState(() => _map = m);
+              widget.bus.shape(_spec.rows, _spec.cols);
+            }
+
+            Future<bool> _tapAt(int row, int col) async {
+              final box = _key.currentContext?.findRenderObject() as RenderBox?;
+              if (box == null) return false;
+              final size = box.size;
+              final x = size.width * (_spec.left + (col + 0.5) * (_spec.right - _spec.left) / _spec.cols);
+              final y = size.height * (_spec.top + (row + 0.5) * (_spec.bottom - _spec.top) / _spec.rows);
+              final g = box.localToGlobal(Offset(x, y));
+              return Bridge.tap(g.dx.round(), g.dy.round());
+            }
+
+            void _toggle() {
+              if (_running) {
+                _engine?.stop();
+                return;
+              }
+              final m = _map;
+              if (m == null) {
+                toast(context, 'اعتمد خريطة أولاً من تبويب التحليل');
+                return;
+              }
+              widget.bus.shape(_spec.rows, _spec.cols);
+              _engine = Engine(
+                spec: _spec,
+                mapping: m,
+                bus: widget.bus,
+                tapFn: _tapAt,
+                intervalMs: _interval,
+                source: Source.frame,
+                onLog: (l) => setState(() {
+                  _logs.insert(0, l);
+                  if (_logs.length > 60) _logs.removeLast();
+                }),
+                onBoard: (b) => setState(() => _board = b),
+                onState: (v) => setState(() => _running = v),
+              );
+              _engine!.start();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return ListView(
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 24),
+                children: [
+                  Section(
+                    title: 'الحدود',
+                    trailing: TextButton(
+                      onPressed: _reload,
+                      child: const Text('تحديث'),
+                    ),
+                    child: Column(
+                      children: [
+                        Text(
+                          '${_spec.rows} صفوف × ${_spec.cols} أعمدة',
+                          style: const TextStyle(fontSize: 12, color: kMuted),
+                        ),
+                        _s('أعلى', _spec.top, (v) => _spec = _spec.copy(top: v)),
+                        _s('أسفل', _spec.bottom, (v) => _spec = _spec.copy(bottom: v)),
+                        _s('يسار', _spec.left, (v) => _spec = _spec.copy(left: v)),
+                        _s('يمين', _spec.right, (v) => _spec = _spec.copy(right: v)),
+                        Text('فاصل ${_interval}ms',
+                            style: const TextStyle(fontSize: 12, color: kMuted)),
+                        Slider(
+                          value: _interval.toDouble(),
+                          min: 400,
+                          max: 2500,
+                          divisions: 21,
+                          onChanged: (v) => setState(() => _interval = v.round()),
+                        ),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: FilledButton.icon(
+                                onPressed: _toggle,
+                                icon: Icon(_running ? Icons.stop : Icons.play_arrow),
+                                label: Text(_running ? 'إيقاف' : 'تشغيل'),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            IconButton.filledTonal(
+                              onPressed: () async {
+                                final b = await Bridge.capture();
+                                if (b == null) return;
+                                try {
+                                  setState(() => _board = readBoard(b, _spec, 0.5));
+                                } catch (e) {
+                                  toast(context, '$e');
+                                }
+                              },
+                              icon: const Icon(Icons.camera_alt_outlined),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (_board != null)
+                    Section(
+                      title: 'اللوحة',
+                      child: AspectRatio(
+                        aspectRatio: _spec.cols / _spec.rows,
+                        child: GridView.builder(
+                          key: _key,
+                          physics: const NeverScrollableScrollPhysics(),
+                          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: _spec.cols,
+                          ),
+                          itemCount: _spec.rows * _spec.cols,
+                          itemBuilder: (context, i) {
+                            final c = _board!.at(i ~/ _spec.cols, i % _spec.cols);
+                            final st = c?.state ?? CellState.hidden;
+                            return Container(
+                              margin: const EdgeInsets.all(1),
+                              color: switch (st) {
+                                CellState.safe => kGreen,
+                                CellState.mushroom => kDanger,
+                                CellState.hidden => kApple,
+                              },
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                  Section(
+                    title: 'السجل',
+                    child: Column(
+                      children: [
+                        for (final l in _logs)
+                          Text(
+                            l.msg,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: l.error ? kDanger : kMuted,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            }
+
+            Widget _s(String label, double v, void Function(double) f) => Row(
+                  children: [
+                    SizedBox(
+                      width: 42,
+                      child: Text(label, style: const TextStyle(fontSize: 11)),
+                    ),
+                    Expanded(
+                      child: Slider(
+                        value: v,
+                        onChanged: (x) => setState(() => f(x)),
+                      ),
+                    ),
+                  ],
+                );
+          }
+          EOF
+          cat > src/lib/screens/guide.dart <<'EOF'
+          import 'package:flutter/material.dart';
+
+          import '../widgets.dart';
+
+          class GuideScreen extends StatelessWidget {
+            const GuideScreen({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return ListView(
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 24),
+                children: [
+                  _t('لماذا WebView وليس MITM',
+                      'MITM على تطبيق 1xbet بيصطدم بشهادة مثبتة وبقناة WebSocket مشفرة. '
+                      'لما تشغّل اللعبة داخل WebView تبعك، إنت المتحكم بالعميل: بتحقن JS، بتعترض الرسائل قبل تشفيرها، '
+                      'وبتقرأ الحالة من الذاكرة مباشرة. بلا شهادات وبلا روت.'),
+                  _t('مسار الاكتشاف',
+                      '1) سجّل دخولك بتبويب الاعتراض. 2) افتح اللعبة. 3) العب جولة واحدة. '
+                      '4) ارجع لتبويب التحليل: رح تشوف مسارات مرشحة مرتّبة بدرجة ثقة. 5) اعتمد المسار الصح وحدد أي قيمة = مسموم. '
+                      '6) ارجع للتشغيل.'),
+                  _t('كيف تقرأ درجة الثقة',
+                      'الدرجة فوق 70 = طول مطابق تماماً + قيم محدودة + اسم مفتاح منطقي. '
+                      'تحت 40 = غالباً ضوضاء. لا تعتمد مسار بدرجة منخفضة لأن المحرك رح يضغط عالفاضي.'),
+                  _t('الطبقة الاحتياطية',
+                      'إذا البروتوكول مشفّر أو اللعبة بترسم Canvas فقط، المحرك بيرجع للطبقة 0: التقاط شاشة + تحليل إضاءة. '
+                      'أبطأ وأقل دقة، بس بيشتغل حتى لو الحقن فشل.'),
+                  _t('التحقق العادل',
+                      'بعض الجولات بتنشر server_seed_hash قبل وserver_seed بعد. إذا لقيت الحقلين، الهاش بيتحقق بـSHA-256 '
+                      'والمصفوفة بتنحسب محلياً بـHMAC. إذا الهاش طابق، الحساب صحيح رياضياً — بلا اعتراض شبكة أصلاً.'),
+                  _t('حدود وأخطاء',
+                      'الرابط بيختلف بحسب الدولة (com / .com/en / نسخة المرآة) — بدّله يدوياً. '
+                      'التسجيل بالدخول لازم يصير داخل الـWebView نفسه وإلا الكوكيز ما بتنعكس. '
+                      'بعد تحديث اللعبة، المسار بيتغيّر — أعد الاكتشاف.'),
+                  _t('قاعدة الرهان',
+                      'لا ترفع الرهان قبل 30 جولة تتحقق فيها دقة التوقع. سجّل كل جولة. '
+                      'إذا الدقة نزلت تحت 90%، المحرك عم يقرأ غلط — أوقف وأعد الاكتشاف.'),
+                ],
+              );
+            }
+
+            Widget _t(String title, String body) => Card(
+                  color: kCard,
+                  child: ExpansionTile(
+                    title: Text(title,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.bold, fontSize: 14)),
+                    childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                    expandedCrossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(body,
+                          style: const TextStyle(
+                              fontSize: 13, height: 1.7, color: kMuted)),
+                    ],
+                  ),
+                );
+          }
+          EOF
+          cat > src/lib/main.dart <<'EOF'
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+
+          import 'frames.dart';
+          import 'screens/discover.dart';
+          import 'screens/guide.dart';
+          import 'screens/intercept.dart';
+          import 'screens/run.dart';
+          import 'widgets.dart';
+
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            SystemChrome.setSystemUIOverlayStyle(
+              const SystemUiOverlayStyle(statusBarColor: Colors.transparent),
+            );
+            runApp(const CrackerApp());
+          }
+
+          class CrackerApp extends StatelessWidget {
+            const CrackerApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: 'كاسر التفاح',
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(
+                  useMaterial3: true,
+                  brightness: Brightness.dark,
+                  scaffoldBackgroundColor: kBg,
+                  colorScheme: const ColorScheme.dark(
+                    primary: kGreen,
+                    secondary: kGreen,
+                    surface: kCard,
+                  ),
+                ),
+                builder: (context, child) => Directionality(
+                  textDirection: TextDirection.rtl,
+                  child: child ?? const SizedBox.shrink(),
+                ),
+                home: const Root(),
+              );
+            }
+          }
+
+          class Root extends StatefulWidget {
+            const Root({super.key});
+
+            @override
+            State<Root> createState() => _RootState();
+          }
+
+          class _RootState extends State<Root> {
+            int _i = 0;
+            final _bus = FrameBus();
+
+            @override
+            Widget build(BuildContext context) {
+              final pages = [
+                InterceptScreen(bus: _bus),
+                DiscoverScreen(bus: _bus),
+                RunScreen(bus: _bus),
+                const GuideScreen(),
+              ];
+              return Scaffold(
+                body: SafeArea(child: IndexedStack(index: _i, children: pages)),
+                bottomNavigationBar: NavigationBar(
+                  selectedIndex: _i,
+                  onDestinationSelected: (v) => setState(() => _i = v),
+                  backgroundColor: kCard,
+                  indicatorColor: kGreen.withOpacity(0.2),
+                  destinations: const [
+                    NavigationDestination(
+                      icon: Icon(Icons.language_outlined),
+                      selectedIcon: Icon(Icons.language),
+                      label: 'اعتراض',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.search_outlined),
+                      selectedIcon: Icon(Icons.search),
+                      label: 'تحليل',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.bolt_outlined),
+                      selectedIcon: Icon(Icons.bolt),
+                      label: 'تشغيل',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.menu_book_outlined),
+                      selectedIcon: Icon(Icons.menu_book),
+                      label: 'دليل',
+                    ),
+                  ],
+                ),
+              );
+            }
+          }
+          EOF
+          cat > src/lib/frames_shape.dart <<'EOF'
+          EOF
+          cat > native/MainActivity.kt <<'EOF'
+          package com.surebet.fruitcracker
+
+          import android.content.ComponentName
+          import android.provider.Settings
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import rikka.shizuku.Shizuku
+          import java.io.ByteArrayOutputStream
+
+          class MainActivity : FlutterActivity() {
+              private val channel = "cracker/bridge"
+              private val reqCode = 4242
+
+              override fun configureFlutterEngine(engine: FlutterEngine) {
+                  super.configureFlutterEngine(engine)
+                  MethodChannel(engine.dartExecutor.binaryMessenger, channel)
+                      .setMethodCallHandler { call, result ->
+                          try {
+                              when (call.method) {
+                                  "status" -> result.success(status())
+                                  "request" -> { request(); result.success(status()) }
+                                  "sh" -> result.success(exec(call.argument<String>("cmd") ?: ""))
+                                  "capture" -> result.success(capture())
+                                  "tap" -> result.success(
+                                      tap(call.argument<Int>("x") ?: 0, call.argument<Int>("y") ?: 0)
+                                  )
+                                  "accessibility" -> result.success(accessOn())
+                                  else -> result.notImplemented()
+                              }
+                          } catch (t: Throwable) {
+                              result.error("E", t.message, null)
+                          }
+                      }
+              }
+
+              private fun alive(): Boolean = try { Shizuku.pingBinder() } catch (t: Throwable) { false }
+
+              private fun granted(): Boolean = try {
+                  alive() && Shizuku.checkSelfPermission() ==
+                      android.content.pm.PackageManager.PERMISSION_GRANTED
+              } catch (t: Throwable) { false }
+
+              private fun status(): Map<String, Any> = mapOf(
+                  "alive" to alive(),
+                  "granted" to granted(),
+                  "accessibility" to accessOn()
+              )
+
+              private fun request() {
+                  try { if (alive() && !granted()) Shizuku.requestPermission(reqCode) } catch (t: Throwable) {}
+              }
+
+              private fun exec(cmd: String): String {
+                  if (cmd.isBlank()) return ""
+                  return try {
+                      val p = Shizuku.newProcess(arrayOf("sh", "-c", cmd), null, null)
+                      val out = p.inputStream.bufferedReader().readText()
+                      p.waitFor()
+                      out
+                  } catch (t: Throwable) { "" }
+              }
+
+              private fun capture(): String = try {
+                  val p = Shizuku.newProcess(arrayOf("sh", "-c", "screencap -p | base64 -w0"), null, null)
+                  val buf = ByteArrayOutputStream()
+                  p.inputStream.copyTo(buf)
+                  p.waitFor()
+                  buf.toString("UTF-8").replace("\n", "").replace("\r", "")
+              } catch (t: Throwable) { "" }
+
+              private fun tap(x: Int, y: Int): Boolean {
+                  if (TapService.instance != null && TapService.tap(x, y)) return true
+                  return try {
+                      val p = Shizuku.newProcess(arrayOf("sh", "-c", "input tap $x $y"), null, null)
+                      p.waitFor() == 0
+                  } catch (t: Throwable) { false }
+              }
+
+              private fun accessOn(): Boolean {
+                  val want = ComponentName(this, TapService::class.java)
+                  val flat = Settings.Secure.getString(
+                      contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                  ) ?: return false
+                  return flat.contains(want.flattenToString())
+              }
+          }
+          EOF
+          cat > native/TapService.kt <<'EOF'
+          package com.surebet.fruitcracker
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Path
+          import android.view.accessibility.AccessibilityEvent
+
+          class TapService : AccessibilityService() {
+              override fun onServiceConnected() { instance = this }
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+              override fun onDestroy() {
+                  if (instance === this) instance = null
+                  super.onDestroy()
+              }
+
+              companion object {
+                  var instance: TapService? = null
+                  fun tap(x: Int, y: Int): Boolean {
+                      val svc = instance ?: return false
+                      return try {
+                          val path = Path()
+                          path.moveTo(x.toFloat(), y.toFloat())
+                          val g = GestureDescription.Builder()
+                              .addStroke(GestureDescription.StrokeDescription(path, 0, 45))
+                              .build()
+                          svc.dispatchGesture(g, null, null)
+                          true
+                      } catch (t: Throwable) { false }
+                  }
+              }
+          }
+          EOF
+          cat > native/res/tap_service.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeAllMask"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canPerformGestures="true"
+              android:notificationTimeout="50" />
+          EOF
+          cat > native/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <application
+                  android:label="كاسر التفاح"
+                  android:name="${applicationName}"
+                  android:icon="@mipmap/ic_launcher"
+                  android:usesCleartextTraffic="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:theme="@style/LaunchTheme"
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+                      android:hardwareAccelerated="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <meta-data
+                          android:name="io.flutter.embedding.android.NormalTheme"
+                          android:resource="@style/NormalTheme" />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".TapService"
+                      android:exported="false"
+                      android:label="كاسر التفاح"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/tap_service" />
+                  </service>
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+                  <meta-data android:name="flutterEmbedding" android:value="2" />
+              </application>
+              <queries>
+                  <package android:name="com.onexbet.app" />
+                  <intent>
+                      <action android:name="android.intent.action.PROCESS_TEXT" />
+                      <data android:mimeType="text/plain" />
+                  </intent>
+              </queries>
+          </manifest>
+          EOF
+          cd src
+          zip -rq ../project.zip .
+          cd ..
+          echo ready
+
+      - name: Upload source zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: project-zip
+          path: project.zip
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Scaffold and inject
+        run: |
+          set -e
+          flutter --version
+          flutter config --no-analytics
+          flutter create --platforms=android --org com.surebet --project-name fruitcracker /tmp/app
+          rm -rf /tmp/app/lib /tmp/app/test /tmp/app/analysis_options.yaml
+          cp -r src/lib /tmp/app/lib
+          rm -f /tmp/app/lib/frames_shape.dart
+          cp src/pubspec.yaml /tmp/app/pubspec.yaml
+          K=/tmp/app/android/app/src/main/kotlin/com/surebet/fruitcracker
+          mkdir -p $K /tmp/app/android/app/src/main/res/xml
+          cp native/MainActivity.kt $K/MainActivity.kt
+          cp native/TapService.kt $K/TapService.kt
+          cp native/res/tap_service.xml /tmp/app/android/app/src/main/res/xml/tap_service.xml
+          cp native/AndroidManifest.xml /tmp/app/android/app/src/main/AndroidManifest.xml
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('/tmp/app/android/app/build.gradle.kts')
+          s = p.read_text()
+          s = s.replace('dependencies {',
+              'dependencies {\n    implementation("dev.rikka.shizuku:api:13.1.5")\n    implementation("dev.rikka.shizuku:provider:13.1.5")')
+          s = s.replace('minSdk = flutter.minSdkVersion', 'minSdk = 24')
+          p.write_text(s)
+          PY
+          cd /tmp/app
+          flutter pub get
+
+      - name: Build release apk
+        run: |
+          set -e
+          cd /tmp/app
+          flutter build apk --release
+
+      - name: Upload apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-apk
+          path: /tmp/app/build/app/outputs/flutter-apk/app-release.apk
